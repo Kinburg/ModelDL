@@ -1455,6 +1455,18 @@ class Manager:
         if self.settings.fetch_previews and self.settings.write_compat_files:
             await self._write_preview(path, task)
         self._landed(task, path)
+        await self._keep_samples(task)
+
+    async def _keep_samples(self, task: Task) -> None:
+        """Save a finished download's samples for good, when Settings says so: in the
+        background, with the progress in the status bar like any other run of them, and never
+        in the way of the download."""
+        if not (self.settings.save_samples and self.settings.fetch_previews):
+            return
+        entries = previews.entries(task.meta)
+        if entries:
+            with contextlib.suppress(Exception):
+                await self.library.samples.add([entries])
 
     def _landed(self, task: Task, path: Path) -> None:
         """A download is done: into the library with it, then tell the page."""

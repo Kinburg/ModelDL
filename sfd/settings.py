@@ -73,6 +73,11 @@ class Settings:
     # Where fetched previews are kept. A cache, not a library: it holds thumbnails nobody
     # asked to keep, and deleting it costs one round trip per picture.
     preview_dir: str = "previews"
+    # Where saved samples are kept: the pictures and videos as uploaded, for good. Not a
+    # cache — nothing here clears it, and what is in it is shown with the network gone.
+    samples_dir: str = "samples"
+    # Save the samples of each download as it finishes. Off: only Save samples saves any.
+    save_samples: bool = False
     # Civitai marks its own samples, and a model's pictures appearing unasked in a queue on
     # a shared screen is its own kind of problem. Covered until clicked.
     blur_nsfw: bool = True

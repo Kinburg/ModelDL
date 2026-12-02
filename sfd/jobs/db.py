@@ -166,6 +166,26 @@ CREATE TABLE IF NOT EXISTS search_hidden_authors (
     username  TEXT PRIMARY KEY COLLATE NOCASE,
     hidden_at REAL NOT NULL
 );
+
+-- Models put together by a person without moving a file: Favorites, and any collection they
+-- name. A model can be in several. The one with kind 'favorites' is always there, first,
+-- and is neither renamed nor deleted.
+CREATE TABLE IF NOT EXISTS collections (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'custom',
+    position   REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+-- What is in each. By the model's id, which a move inside the app, a move noticed by the
+-- walk and a relink all keep; a model forgotten or deleted takes its rows with it.
+CREATE TABLE IF NOT EXISTS collection_models (
+    collection_id INTEGER NOT NULL,
+    model_id      INTEGER NOT NULL,
+    added_at      REAL NOT NULL,
+    PRIMARY KEY (collection_id, model_id)
+);
 """
 
 # Indexes are created separately, after migration. `CREATE TABLE IF NOT EXISTS` is a no-op
@@ -182,7 +202,10 @@ CREATE INDEX IF NOT EXISTS tasks_model ON tasks(model_id);
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_identity_open ON tasks(identity) WHERE state != 'done';
 CREATE UNIQUE INDEX IF NOT EXISTS models_key ON models(key);
 CREATE INDEX IF NOT EXISTS models_sha256 ON models(sha256);
+CREATE INDEX IF NOT EXISTS collection_models_model ON collection_models(model_id);
 """
+
+FAVORITES = "favorites"
 
 # The states a task moves through. `blocked` means classification was not confident enough
 # to file the model on its own; it waits for a person rather than guessing.
@@ -487,6 +510,12 @@ class Database:
             self._conn.executescript(SCHEMA)
             self._migrate()
             self._conn.executescript(INDEXES)
+            self._conn.execute(
+                "INSERT INTO collections (name, kind, position, created_at) "
+                "SELECT 'Favorites', ?, 0, ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM collections WHERE kind = ?)",
+                (FAVORITES, time.time(), FAVORITES),
+            )
             # A task marked running when the process died is not running now.
             self._conn.execute(
                 "UPDATE tasks SET state = ? WHERE state = ?", (PENDING, RUNNING)
@@ -763,6 +792,9 @@ class Database:
     def delete_model(self, model_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+            # A collection does not keep a model the library has let go of: rows left behind
+            # would still be counted in it.
+            self._conn.execute("DELETE FROM collection_models WHERE model_id = ?", (model_id,))
             self._conn.commit()
 
     def get_model(self, model_id: int) -> Model | None:
@@ -992,6 +1024,145 @@ class Database:
                 )
             self._conn.commit()
         return cursor.rowcount > 0
+
+    # --- collections ----------------------------------------------------------
+
+    def list_collections(self) -> list[dict[str, Any]]:
+        """Favorites first, then the rest in the order they were put in, each with how many
+        models are in it."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM collections ORDER BY kind != ?, position, id", (FAVORITES,)
+            ).fetchall()
+            members = self._conn.execute(
+                "SELECT collection_id, model_id FROM collection_models ORDER BY added_at, model_id"
+            ).fetchall()
+        inside: dict[int, list[int]] = {}
+        for member in members:
+            inside.setdefault(member["collection_id"], []).append(member["model_id"])
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "kind": row["kind"],
+                "favorites": row["kind"] == FAVORITES,
+                "count": len(inside.get(row["id"], [])),
+            }
+            for row in rows
+        ]
+
+    def get_collection(self, collection_id: int) -> dict[str, Any] | None:
+        return next((c for c in self.list_collections() if c["id"] == collection_id), None)
+
+    def favorites_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM collections WHERE kind = ?", (FAVORITES,)
+            ).fetchone()
+        return int(row["id"])
+
+    def add_collection(self, name: str) -> dict[str, Any]:
+        """A new collection, at the bottom of the list."""
+        with self._lock:
+            last = self._conn.execute("SELECT MAX(position) FROM collections").fetchone()[0]
+            cursor = self._conn.execute(
+                "INSERT INTO collections (name, kind, position, created_at) VALUES (?, 'custom', ?, ?)",
+                (name, (last or 0) + 1, time.time()),
+            )
+            self._conn.commit()
+            collection_id = cursor.lastrowid
+        return self.get_collection(collection_id)  # type: ignore[arg-type,return-value]
+
+    def rename_collection(self, collection_id: int, name: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE collections SET name = ? WHERE id = ?", (name, collection_id))
+            self._conn.commit()
+
+    def delete_collection(self, collection_id: int) -> None:
+        """The collection and what it lists — never the models themselves."""
+        with self._lock:
+            self._conn.execute("DELETE FROM collection_models WHERE collection_id = ?", (collection_id,))
+            self._conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+            self._conn.commit()
+
+    def reorder_collections(self, ids: list[int]) -> None:
+        """Put the collections named in this order; any not named keep their place after
+        them. Favorites stays first whatever its position says."""
+        with self._lock:
+            for position, collection_id in enumerate(ids, start=1):
+                self._conn.execute(
+                    "UPDATE collections SET position = ? WHERE id = ?", (position, collection_id)
+                )
+            rest = self._conn.execute(
+                f"SELECT id FROM collections WHERE id NOT IN ({','.join('?' * len(ids)) or 'NULL'}) "
+                "ORDER BY position, id",
+                tuple(ids),
+            ).fetchall()
+            for offset, row in enumerate(rest, start=len(ids) + 1):
+                self._conn.execute(
+                    "UPDATE collections SET position = ? WHERE id = ?", (offset, row["id"])
+                )
+            self._conn.commit()
+
+    def collect(self, collection_id: int, model_ids: Iterable[int]) -> list[int]:
+        """Put models in a collection. The ones that were not in it already."""
+        now = time.time()
+        added: list[int] = []
+        with self._lock:
+            for model_id in dict.fromkeys(model_ids):
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO collection_models (collection_id, model_id, added_at) "
+                    "SELECT ?, id, ? FROM models WHERE id = ?",
+                    (collection_id, now, model_id),
+                )
+                if cursor.rowcount:
+                    added.append(model_id)
+            self._conn.commit()
+        return added
+
+    def uncollect(self, collection_id: int, model_ids: Iterable[int]) -> list[int]:
+        """Take models out of a collection. The ones that were in it."""
+        removed: list[int] = []
+        with self._lock:
+            for model_id in dict.fromkeys(model_ids):
+                cursor = self._conn.execute(
+                    "DELETE FROM collection_models WHERE collection_id = ? AND model_id = ?",
+                    (collection_id, model_id),
+                )
+                if cursor.rowcount:
+                    removed.append(model_id)
+            self._conn.commit()
+        return removed
+
+    def memberships(self) -> dict[int, list[int]]:
+        """Which collections each model is in, for every model in one."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT model_id, collection_id FROM collection_models ORDER BY collection_id"
+            ).fetchall()
+        found: dict[int, list[int]] = {}
+        for row in rows:
+            found.setdefault(row["model_id"], []).append(row["collection_id"])
+        return found
+
+    def collections_of(self, model_id: int) -> list[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT collection_id FROM collection_models WHERE model_id = ? ORDER BY collection_id",
+                (model_id,),
+            ).fetchall()
+        return [row["collection_id"] for row in rows]
+
+    def carry_collections(self, from_id: int, to_id: int) -> None:
+        """One model taking another's place keeps every collection either was in."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO collection_models (collection_id, model_id, added_at) "
+                "SELECT collection_id, ?, added_at FROM collection_models WHERE model_id = ?",
+                (to_id, from_id),
+            )
+            self._conn.execute("DELETE FROM collection_models WHERE model_id = ?", (from_id,))
+            self._conn.commit()
 
 
 def _to_preset(row: sqlite3.Row) -> dict[str, Any]:

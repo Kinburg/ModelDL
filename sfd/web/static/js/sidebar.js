@@ -8,13 +8,17 @@ import { esc, fmtAgo, fmtBytes, plural } from "./util.js";
 import { icon } from "./icons.js";
 import {
   state, tree, invalidate, remember, onRender, activeTasks, missingModels, unidentifiedModels,
-  nodeKey, updateGroups,
+  nodeKey, updateGroups, modelsInCollection, collectionOf, modelsIn,
 } from "./store.js";
 import { showMenu } from "./menu.js";
 import {
   go, moveModels, newFolder, hideFolder, revealFolder, addRoot, removeRoot, makePrimary, rescan,
+  collect, newCollection, renameCollection, deleteCollection, moveCollection, saveSamples,
 } from "./actions.js";
 import { openPreset, renamePreset, deletePreset, movePreset } from "./search.js";
+
+// The models that came with sample pictures, for Save samples.
+const withSamples = (models) => models.filter((m) => m.previews);
 
 const VIEWS = [
   { kind: "downloads", label: "Downloads", icon: "download" },
@@ -80,12 +84,29 @@ function renderSidebar() {
   const searching = current.kind === "civitai";
   const presets = state.civitai.presets.map((p) => `
     <button class="side-item preset ${searching && current.preset === p.id ? "on" : ""}" data-preset="${p.id}" title="${esc(p.name)}">
-      ${icon("star")}<span class="side-label">${esc(p.name)}</span>${unseenBadge(p)}
+      ${icon("bookmark")}<span class="side-label">${esc(p.name)}</span>${unseenBadge(p)}
     </button>`).join("");
+
+  const collections = state.collections.map((c) => {
+    const count = modelsInCollection(c.id).length;
+    const on = current.kind === "collection" && current.id === c.id;
+    return `
+    <button class="side-item collection ${on ? "on" : ""}" data-collection="${c.id}" title="${esc(c.name)} — drop models here to add them; nothing moves on disk">
+      ${icon(c.favorites ? "star" : "collection", c.favorites ? "fav" : "")}<span class="side-label">${esc(c.name)}</span>${count ? `<span class="badge quiet">${count}</span>` : ""}
+    </button>`;
+  }).join("");
 
   const scrolled = holder.querySelector(".tree")?.scrollTop || 0;
   holder.innerHTML = `
     <div class="side-section">${views}</div>
+    <div class="side-section">
+      <div class="side-title">
+        <span>Collections</span>
+        <span class="grow"></span>
+        <button class="icon-button" data-action="new-collection" title="New collection">${icon("plus")}</button>
+      </div>
+      ${collections}
+    </div>
     <div class="side-section">
       <div class="side-title"><span>Civitai</span></div>
       <button class="side-item ${searching && !current.preset ? "on" : ""}" data-view="civitai">
@@ -161,10 +182,13 @@ export function wireSidebar() {
     if (view) { go({ kind: view.dataset.view }); return; }
     const preset = event.target.closest("[data-preset]");
     if (preset) { openPreset(Number(preset.dataset.preset)); return; }
+    const collection = event.target.closest("[data-collection]");
+    if (collection) { go({ kind: "collection", id: Number(collection.dataset.collection) }); return; }
     const action = event.target.closest("[data-action]");
     if (action) {
       if (action.dataset.action === "add-root") addRoot();
       if (action.dataset.action === "rescan") rescan({ quiet: false });
+      if (action.dataset.action === "new-collection") newCollection();
       return;
     }
     const row = event.target.closest(".tree-row");
@@ -195,15 +219,38 @@ export function wireSidebar() {
       ]);
       return;
     }
+    const collection = event.target.closest("[data-collection]");
+    if (collection) {
+      event.preventDefault();
+      const id = Number(collection.dataset.collection);
+      const own = state.collections.filter((c) => !c.favorites);
+      const at = own.findIndex((c) => c.id === id);
+      const favorites = collectionOf(id)?.favorites;
+      const pictured = withSamples(modelsInCollection(id));
+      showMenu(event.clientX, event.clientY, [
+        { label: "Open", icon: favorites ? "star" : "collection", run: () => go({ kind: "collection", id }) },
+        state.settings.fetch_previews && { label: `Save samples of ${plural(pictured.length, "model")}`, icon: "save", disabled: !pictured.length, run: () => saveSamples(pictured.map((m) => m.id)) },
+        !favorites && { label: "Rename…", icon: "edit", run: () => renameCollection(id) },
+        !favorites && { label: "Move up", icon: "arrow-up", disabled: at <= 0, run: () => moveCollection(id, -1) },
+        !favorites && { label: "Move down", icon: "arrow-down", disabled: at >= own.length - 1, run: () => moveCollection(id, 1) },
+        "-",
+        { label: "New collection…", icon: "plus", run: () => newCollection() },
+        !favorites && "-",
+        !favorites && { label: "Delete…", icon: "trash", danger: true, run: () => deleteCollection(id) },
+      ]);
+      return;
+    }
     const row = event.target.closest(".tree-row");
     if (!row || row.dataset.node === "outside") return;
     event.preventDefault();
     const { root, relative } = parseNode(row.dataset.node);
     const top = relative === "";
     const info = state.roots[root];
+    const pictured = withSamples(modelsIn(root, relative));
     showMenu(event.clientX, event.clientY, [
       { label: "Show in Explorer", icon: "external", run: () => revealFolder(root, relative) },
       { label: "New folder…", icon: "plus", run: () => newFolder(root, relative) },
+      state.settings.fetch_previews && { label: `Save samples of ${plural(pictured.length, "model")} here`, icon: "save", disabled: !pictured.length, run: () => saveSamples(pictured.map((m) => m.id)) },
       "-",
       !top && { label: "Hide from the library", icon: "eye-off", run: () => hideFolder(root, relative) },
       top && !info.primary && { label: "File downloads here", icon: "download", run: () => makePrimary(root) },
@@ -222,6 +269,17 @@ export function wireSidebar() {
   };
   holder.addEventListener("dragover", (event) => {
     if (!event.dataTransfer.types.includes("application/x-modeldl-models")) return;
+    // Onto a collection it is added, and stays where it is: a copy cursor, not a move.
+    const collection = event.target.closest("[data-collection]");
+    if (collection) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      if (over === collection) return;
+      clear();
+      over = collection;
+      collection.classList.add("drop");
+      return;
+    }
     const row = event.target.closest(".tree-row");
     if (!row || row.dataset.node === "outside") { clear(); return; }
     event.preventDefault();
@@ -245,14 +303,16 @@ export function wireSidebar() {
     if (!holder.contains(event.relatedTarget)) clear();
   });
   holder.addEventListener("drop", async (event) => {
+    const collection = event.target.closest("[data-collection]");
     const row = event.target.closest(".tree-row");
     clear();
     const data = event.dataTransfer.getData("application/x-modeldl-models");
-    if (!row || !data) return;
+    if ((!row && !collection) || !data) return;
     event.preventDefault();
-    const { root, relative } = parseNode(row.dataset.node);
     let ids;
     try { ids = JSON.parse(data); } catch { return; }
+    if (collection) { await collect(Number(collection.dataset.collection), ids); return; }
+    const { root, relative } = parseNode(row.dataset.node);
     await moveModels(ids, root, relative);
   });
 }

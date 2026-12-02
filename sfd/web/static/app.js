@@ -34,6 +34,7 @@ function renderHeader() {
     unidentified: "Filter these",
     duplicates: "Search the library",
     cleanup: "Filter the leftovers",
+    collection: "Filter the collection",
     settings: "Search the library",
   }[state.view.kind] || "Search";
   if (search.placeholder !== placeholder) search.placeholder = placeholder;
@@ -167,6 +168,11 @@ function deleteSelection() {
   const keys = [...state.selection];
   if (!keys.length) return;
   const kinds = new Set(keys.map((k) => k[0]));
+  if (kinds.has("m") && state.view.kind === "collection") {
+    // Out of the collection, as from a playlist; the files stay. Deleting them is in the menu.
+    act.collect(state.view.id, selectedModels().map((m) => m.id), false);
+    return;
+  }
   if (kinds.has("m")) {
     const models = selectedModels();
     const present = models.filter((m) => m.state === "present").map((m) => m.id);
@@ -221,6 +227,9 @@ function wireKeys() {
     } else if (event.key === "Delete") {
       event.preventDefault();
       deleteSelection();
+    } else if (!mod && !event.altKey && event.key.toLowerCase() === "f") {
+      const models = selectedModels();
+      if (models.length) { event.preventDefault(); act.toggleFavorite(models.map((m) => m.id)); }
     } else if (event.key === "Enter") {
       const models = selectedModels();
       if (models.length === 1 && models[0].previews && models[0].state === "present") {
@@ -313,10 +322,21 @@ function onEvent(data) {
       state.jobs = { current: data.current, queued: data.queued || [] };
       invalidate("status");
       return;
+    case "collections":
+      act.takeCollections(data.collections);
+      return;
     case "slow_down":
       // A service asked for fewer requests, and everything asking it is waiting.
       state.slowDown = { ...state.slowDown, [data.service]: Math.max(state.slowDown[data.service] || 0, data.until * 1000) };
       invalidate("status");
+      return;
+    case "samples":
+      state.samplesRun = data.running ? data : null;
+      invalidate("status");
+      if (!data.running && data.result) {
+        act.reportSamples(data.result);
+        document.dispatchEvent(new CustomEvent("samples-saved"));
+      }
       return;
     case "update_check":
       // Driven by the stream, like a move: the check outlives a reload, and a second window
@@ -419,7 +439,9 @@ function restore(settings) {
 function firstView() {
   const saved = state.prefs.view;
   if (saved && saved.kind) {
-    if (saved.kind !== "folder") return saved;
+    if (saved.kind === "collection") {
+      if (state.collections.some((c) => c.id === saved.id)) return saved;
+    } else if (saved.kind !== "folder") return saved;
     if (saved.root === "outside" || (typeof saved.root === "number" && saved.root < state.roots.length)) return saved;
   }
   const unfinished = [...state.tasks.values()].some((t) => t.state !== "done" && !t.archived);

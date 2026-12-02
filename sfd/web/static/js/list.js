@@ -11,7 +11,7 @@ import { icon, kindIcon } from "./icons.js";
 import {
   state, invalidate, onRender, modelsIn, downloadsIn, activeTasks, missingModels,
   unidentifiedModels, select, folderLabel, remember, placementOf, selectedModels,
-  standingOf, updateGroups, groupTitle,
+  standingOf, updateGroups, groupTitle, collectionOf, modelsInCollection, isFavorite,
 } from "./store.js";
 import { showMenu, menuFrom } from "./menu.js";
 import { covered, openLightbox, previewSrc } from "./lightbox.js";
@@ -147,6 +147,8 @@ function buildView() {
 
   if (view.kind === "updates") return updatesView(query);
 
+  if (view.kind === "collection") return collectionView(view, query);
+
   if (view.kind === "missing") {
     const models = missingModels().filter((m) => matches(m, query))
       .sort((a, b) => (b.missing_since || 0) - (a.missing_since || 0));
@@ -261,6 +263,29 @@ function crumbs(view) {
     links.push(`<span class="crumb-sep">›</span><button class="crumb" data-crumb="${esc(parts.slice(0, index + 1).join("/"))}">${esc(part)}</button>`);
   });
   return links.join("");
+}
+
+// Favorites, or a collection someone made: models from anywhere in the library — missing
+// ones too, grey — listed together without a file being moved.
+function collectionView(view, query) {
+  const collection = collectionOf(view.id);
+  if (!collection) {
+    return { title: "Collection", meta: "", rows: [], empty: "That collection is not there any more.", sortable: false };
+  }
+  const models = sorted(modelsInCollection(collection.id).filter((m) => matches(m, query)));
+  const present = models.filter((m) => m.state !== "missing");
+  const size = present.reduce((sum, m) => sum + (m.size || 0), 0);
+  const favorites = collection.favorites;
+  return {
+    title: `<span class="list-title-icon">${icon(favorites ? "star" : "collection", favorites ? "fav" : "")}</span>${esc(collection.name)}`,
+    meta: `${plural(present.length, "model")} · ${fmtBytes(size)}`
+      + (models.length > present.length ? ` · <span class="warn">${models.length - present.length} missing</span>` : ""),
+    tools: `<button class="icon-button" data-tool="collection-menu" aria-label="More">${icon("dots")}</button>`,
+    rows: models.map((m) => ({ key: `m${m.id}`, html: modelRow(m, { where: true }) })),
+    empty: query ? "Nothing in it matches."
+      : favorites ? "Nothing starred yet. Press F on a model, or click the star beside its name in the details, to put it here."
+        : "Nothing in it yet. Drag models onto it in the sidebar, or right-click a model and choose Add to collection…",
+  };
 }
 
 function folderTools(view) {
@@ -484,6 +509,7 @@ function modelRow(model, { where = false, base = "", keep = null } = {}) {
     : folderLabel(model.root, model.relative);
   const inner = base && model.relative.startsWith(`${base}/`) ? model.relative.slice(base.length + 1) : model.relative;
   const marks = [
+    isFavorite(model) ? `<span class="mark fav" title="In Favorites">${icon("star")}</span>` : "",
     standingOf(model) === "update" ? `<span class="mark accent" title="A newer version: ${esc(model.update.update?.name || "")}${accessLabel(model.update.update?.access) ? ` — ${esc(accessLabel(model.update.update.access))}` : ""}">${icon("update")}</span>` : "",
     model.left_behind ? `<span class="mark warn" title="Files named after it were left in the folder it came from">${icon("back")}</span>` : "",
     model.note ? `<span class="mark note" title="${esc(model.note)}">${icon("note")}</span>` : "",
@@ -661,7 +687,7 @@ function renderList() {
   const list = holder.querySelector("#rows");
   // A redraw of the same list keeps where it was scrolled to; another folder or another
   // view starts at its top.
-  const view = `${state.view.kind}|${state.view.root}|${state.view.relative}|${state.search.trim()}`;
+  const view = `${state.view.kind}|${state.view.root}|${state.view.relative}|${state.view.id}|${state.search.trim()}`;
   const scroll = list && view === shownView ? list.scrollTop : 0;
   shownView = view;
   const sortable = built.sortable !== false;
@@ -752,9 +778,27 @@ export function rowMenu(event, key) {
   showMenu(event.clientX, event.clientY, items);
 }
 
+// The models of these that came with sample pictures to save — none while Settings has the
+// pictures turned off, when nothing is fetched at all.
+const sampled = (models) => (state.settings.fetch_previews ? models.filter((m) => m.previews) : []);
+
+// Favorites and collections for a selection. In a collection's own view, taking the models
+// out of it comes first — and is what Del does there, as it would in a playlist.
+function collectionItems(models) {
+  const ids = models.map((m) => m.id);
+  const here = state.view.kind === "collection" ? collectionOf(state.view.id) : null;
+  return [
+    here && { label: `Take out of ${here.name}`, icon: here.favorites ? "star" : "x", hint: "Del", run: () => act.collect(here.id, ids, false) },
+    !here?.favorites && { label: models.every(isFavorite) ? "Remove from Favorites" : "Add to Favorites", icon: "star", hint: "F", run: () => act.toggleFavorite(ids) },
+    { label: "Add to collection…", icon: "collection", run: () => act.collectDialog(ids) },
+  ];
+}
+
 export function modelMenu(models) {
   if (!models.length) return [];
   const idsOf = models.map((m) => m.id);
+  // In a collection Del takes models out of it; deleting files is the menu's alone there.
+  const del = state.view.kind === "collection" ? undefined : "Del";
   const present = models.filter((m) => m.state === "present");
   const missing = models.filter((m) => m.state === "missing");
   if (models.length > 1) {
@@ -764,8 +808,11 @@ export function modelMenu(models) {
       again.length && { label: `Download ${again.length} again…`, icon: "download", run: () => act.downloadAllAgain(again.map((m) => m.id)) },
       models.some(canIdentify) && { label: "Identify", icon: "hash", run: () => act.identify(models.filter(canIdentify).map((m) => m.id)) },
       { label: "Check for newer versions", icon: "update", run: () => act.checkUpdates(idsOf) },
+      sampled(models).length && { label: `Save samples of ${sampled(models).length}`, icon: "save", run: () => act.saveSamples(sampled(models).map((m) => m.id)) },
       "-",
-      present.length && { label: `Delete ${present.length} from disk…`, icon: "trash", danger: true, hint: "Del", run: () => act.deleteModels(present.map((m) => m.id)) },
+      ...collectionItems(models),
+      "-",
+      present.length && { label: `Delete ${present.length} from disk…`, icon: "trash", danger: true, hint: del, run: () => act.deleteModels(present.map((m) => m.id)) },
       missing.length && { label: `Forget ${missing.length} missing…`, icon: "x", danger: true, run: () => act.forgetModels(missing.map((m) => m.id)) },
     ];
   }
@@ -776,8 +823,11 @@ export function modelMenu(models) {
       { label: "Find online…", icon: "globe", run: () => act.findOnline(model.id) },
       { label: "Find the file…", icon: "search", run: () => act.locateModel(model.id) },
       { label: "Open the folder it was in", icon: "external", run: () => act.revealModel(model.id) },
+      sampled(models).length && { label: "Save samples", icon: "save", run: () => act.saveSamples([model.id]) },
       "-",
-      { label: "Forget…", icon: "x", danger: true, hint: "Del", run: () => act.forgetModels([model.id]) },
+      ...collectionItems(models),
+      "-",
+      { label: "Forget…", icon: "x", danger: true, hint: del, run: () => act.forgetModels([model.id]) },
     ];
   }
   const standing = standingOf(model);
@@ -785,6 +835,9 @@ export function modelMenu(models) {
   return [
     { label: "Show in Explorer", icon: "external", run: () => act.revealModel(model.id) },
     model.previews && { label: "Samples", icon: "image", run: () => openLightbox({ kind: "model", id: model.id }, 0, model.filename) },
+    sampled(models).length && { label: "Save samples", icon: "save", run: () => act.saveSamples([model.id]) },
+    "-",
+    ...collectionItems(models),
     "-",
     { label: "Rename", icon: "edit", hint: "F2", run: () => document.dispatchEvent(new CustomEvent("rename-model", { detail: model.id })) },
     { label: "Move to…", icon: "move", run: () => act.moveModelsDialog([model.id]) },
@@ -800,7 +853,7 @@ export function modelMenu(models) {
     model.update?.skipped && { label: `Count ${model.update.skipped.name || "the skipped version"} again`, icon: "eye", run: () => act.skipUpdate([model.id], false) },
     model.checkable && { label: "Check for a newer version", icon: "update", run: () => act.checkUpdates([model.id]) },
     "-",
-    { label: "Delete from disk…", icon: "trash", danger: true, hint: "Del", run: () => act.deleteModels([model.id]) },
+    { label: "Delete from disk…", icon: "trash", danger: true, hint: del, run: () => act.deleteModels([model.id]) },
   ];
 }
 
@@ -919,7 +972,8 @@ export function wireList() {
     const chosen = state.selection.has(key) ? selectedModels().filter((m) => m.state === "present").map((m) => m.id)
       : [Number(key.slice(1))];
     if (!chosen.length) { event.preventDefault(); return; }
-    event.dataTransfer.effectAllowed = "move";
+    // Moved onto a folder, added to a collection.
+    event.dataTransfer.effectAllowed = "copyMove";
     event.dataTransfer.setData("application/x-modeldl-models", JSON.stringify(chosen));
     event.dataTransfer.setData("text/plain", chosen.map((id) => state.models.get(id)?.path).join("\n"));
     const label = document.createElement("div");
@@ -950,6 +1004,18 @@ async function runTool(tool) {
   if (name === "check-updates") return act.checkAllUpdates();
   if (name === "stop-updates") return act.stopUpdateCheck();
   if (name === "download-updates") return act.downloadAllUpdates();
+  if (name === "collection-menu") {
+    const own = !collectionOf(view.id)?.favorites;
+    const pictured = sampled(modelsInCollection(view.id));
+    menuFrom(tool, [
+      state.settings.fetch_previews && { label: `Save samples of ${plural(pictured.length, "model")}`, icon: "save", disabled: !pictured.length, run: () => act.saveSamples(pictured.map((m) => m.id)) },
+      "-",
+      own && { label: "Rename…", icon: "edit", run: () => act.renameCollection(view.id) },
+      "-",
+      own && { label: "Delete…", icon: "trash", danger: true, run: () => act.deleteCollection(view.id) },
+    ]);
+    return;
+  }
   if (name === "folder-menu") {
     const models = modelsIn(view.root, view.relative);
     const present = models.filter((m) => m.state === "present");
@@ -961,6 +1027,7 @@ async function runTool(tool) {
       "-",
       { label: `Identify ${unknown.length} unidentified here`, icon: "hash", disabled: !unknown.length, run: () => act.identify(unknown.map((m) => m.id)) },
       { label: `Check ${known.length} here for newer versions`, icon: "update", disabled: !known.length, run: () => act.checkUpdates(known.map((m) => m.id)) },
+      state.settings.fetch_previews && { label: `Save samples of ${sampled(models).length} here`, icon: "save", disabled: !sampled(models).length, run: () => act.saveSamples(sampled(models).map((m) => m.id)) },
       "-",
       view.relative && { label: "Hide this folder from the library", icon: "eye-off", run: () => act.hideFolder(view.root, view.relative) },
     ]);

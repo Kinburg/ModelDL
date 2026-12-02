@@ -46,7 +46,12 @@ const PATHS = {
   grip: "M9 6h.01 M15 6h.01 M9 12h.01 M15 12h.01 M9 18h.01 M15 18h.01",
   "arrow-up": "M12 19V5 M6 11l6-6 6 6",
   "arrow-down": "M12 5v14 M6 13l6 6 6-6",
+  // Favorites. Filled where it means "this one is in them" (`.fav`).
   star: "M12 3.8l2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z",
+  // A search of Civitai kept under a name.
+  bookmark: "M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v15.5L12 16.2l-6.5 4.3V5A1.5 1.5 0 0 1 7 3.5z",
+  // A collection: models put together without moving a file.
+  collection: "M4 9h16v9.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5z M6 6h12 M8 3h8",
   question: "M9 9.2a3 3 0 1 1 4.2 2.8c-.8.4-1.2 1-1.2 1.9v.6 M12 18h.01",
   // Three nodes and their links: a ComfyUI graph.
   workflow: "M3.5 4.5h5v4h-5z M15.5 4.5h5v4h-5z M9.5 15.5h5v4h-5z M8.5 6.5h7 M6 8.5v6.5a2.5 2.5 0 0 0 2.5 2.5h1 M18 8.5v6.5a2.5 2.5 0 0 1-2.5 2.5h-1",

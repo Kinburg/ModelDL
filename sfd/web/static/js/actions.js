@@ -7,6 +7,7 @@ import { baseName, debounce, esc, fmtBytes, kindLabel, plural, refused } from ".
 import { icon } from "./icons.js";
 import {
   state, invalidate, upsertModel, removeModel, upsertTask, remember, folderLabel, updateGroups,
+  collectionOf, favoritesId, inCollection, isFavorite,
 } from "./store.js";
 import { toast, toastError } from "./toasts.js";
 import { addDialog, confirmDialog, filesDialog, modal, pickFolder, promptDialog } from "./dialogs.js";
@@ -23,7 +24,9 @@ export async function loadLibrary() {
   state.syncedAt = body.synced_at;
   state.jobs = body.job || state.jobs;
   state.updateCheck = body.update_check || null;
+  state.samplesRun = body.samples || null;
   state.models = new Map(body.models.map((m) => [m.id, m]));
+  if (body.collections) state.collections = body.collections;
   state.details.clear();
   invalidate("tree", "list", "inspector", "status", "header");
 }
@@ -760,6 +763,43 @@ async function runCheck(ask) {
   reportCheck(result, { asked: true });
 }
 
+// --- samples saved for good -------------------------------------------------------------
+//
+// In the background, with the progress in the status bar: a whole library's worth is a few
+// thousand pictures. What was saved already is not fetched again.
+
+export async function saveSamples(ids, { all = false } = {}) {
+  let answer;
+  try { answer = await post("/api/samples/save", all ? { all: true } : { ids }); }
+  catch (error) {
+    if (error.status === 409) toast(error.message);
+    else toastError(error);
+    return;
+  }
+  if (answer.queued) {
+    const already = answer.saved ? `, ${answer.saved} saved already` : "";
+    toast(`Saving ${plural(answer.queued, "sample")} of ${plural(answer.models, "model")}${already} — the progress is in the status bar`);
+  } else if (answer.saved) {
+    toast(`${answer.saved === 1 ? "The sample is" : `All ${answer.saved} samples are`} saved already`, { level: "ok" });
+  } else {
+    toast(ids.length === 1 && !all ? "No sample images came with it" : "None of these came with sample images");
+  }
+}
+
+export async function stopSamples() {
+  try { await post("/api/samples/stop"); } catch (error) { toastError(error); }
+}
+
+// Said once a run ends, by the stream: the run outlives the click that started it.
+export function reportSamples(result) {
+  if (!result) return;
+  const saved = result.done - result.failed;
+  const size = result.bytes ? ` · ${fmtBytes(result.bytes)}` : "";
+  const failed = result.failed ? ` · ${result.failed} could not be had` : "";
+  if (result.stopped) toast(`Stopped saving samples — ${saved} of ${result.total} saved${failed}`);
+  else toast(`Saved ${plural(saved, "sample")}${size}${failed}`, { level: result.failed ? "info" : "ok" });
+}
+
 export async function stopUpdateCheck() {
   try { await post("/api/updates/stop"); } catch (error) { toastError(error); }
 }
@@ -1210,6 +1250,176 @@ export async function duplicateCommand(what, key) {
       after: () => loadDuplicates(),
     });
   }
+}
+
+// --- collections -----------------------------------------------------------------------------
+
+export function takeCollections(collections) {
+  if (!collections) return;
+  state.collections = collections;
+  invalidate("tree", "list", "inspector");
+}
+
+// The page's own copy of what each model is in, changed at once rather than when the event
+// stream gets round to it: a star clicked should light up under the click.
+function setMembership(ids, collectionId, add) {
+  for (const id of ids) {
+    const model = state.models.get(id);
+    if (!model) continue;
+    const inside = new Set(model.collections || []);
+    if (add) inside.add(collectionId); else inside.delete(collectionId);
+    model.collections = [...inside].sort((a, b) => a - b);
+  }
+}
+
+// Put models in a collection, or take them out of it. Nothing moves on disk. `quiet` is for
+// the star, which shows its answer where it was clicked; the rest say what happened, with a
+// way back.
+export async function collect(collectionId, ids, add = true, { quiet = false } = {}) {
+  const wanted = [...new Set(ids)];
+  if (!wanted.length) return [];
+  try {
+    const body = await post(`/api/collections/${collectionId}/models`, { ids: wanted, add });
+    setMembership(body.changed, collectionId, add);
+    takeCollections(body.collections);
+    const name = collectionOf(collectionId)?.name || "the collection";
+    if (!quiet && body.changed.length) {
+      toast(`${plural(body.changed.length, "model")} ${add ? "added to" : "taken out of"} ${name}`, {
+        actions: [{ label: "Undo", run: () => collect(collectionId, body.changed, !add, { quiet: true }) }],
+      });
+    } else if (!quiet && add) {
+      toast(`Already in ${name}`);
+    }
+    return body.changed;
+  } catch (error) { toastError(error); return []; }
+}
+
+// The star: every model in the selection into Favorites — or, when every one of them is in
+// it already, all of them out.
+export async function toggleFavorite(ids) {
+  const favorites = favoritesId();
+  const models = ids.map((id) => state.models.get(id)).filter(Boolean);
+  if (favorites === null || !models.length) return;
+  const all = models.every(isFavorite);
+  await collect(favorites, models.map((m) => m.id), !all, { quiet: true });
+}
+
+export async function newCollection(ids = []) {
+  const name = await promptDialog({
+    title: "New collection", label: "A name, as the sidebar will list it. Nothing moves on disk: a collection only lists models.",
+    confirm: "Create",
+  });
+  if (!name || !name.trim()) return null;
+  try {
+    const body = await post("/api/collections", { name: name.trim() });
+    takeCollections(body.collections);
+    if (ids.length) await collect(body.collection.id, ids);
+    return body.collection;
+  } catch (error) { toastError(error); return null; }
+}
+
+export async function renameCollection(id) {
+  const collection = collectionOf(id);
+  if (!collection || collection.favorites) return;
+  const name = await promptDialog({ title: "Rename the collection", value: collection.name, confirm: "Rename" });
+  if (!name || !name.trim() || name.trim() === collection.name) return;
+  try {
+    takeCollections((await put(`/api/collections/${id}`, { name: name.trim() })).collections);
+  } catch (error) { toastError(error); }
+}
+
+export async function deleteCollection(id) {
+  const collection = collectionOf(id);
+  if (!collection || collection.favorites) return;
+  const count = [...state.models.values()].filter((m) => inCollection(m, id)).length;
+  const yes = await confirmDialog({
+    title: "Delete the collection", confirm: "Delete", danger: true,
+    message: `Delete “${esc(collection.name)}”?${count ? ` The ${plural(count, "model")} in it stay where they are on disk — only the list goes.` : ""}`,
+  });
+  if (!yes) return;
+  try {
+    const body = await del(`/api/collections/${id}`);
+    setMembership([...state.models.keys()], id, false);
+    takeCollections(body.collections);
+    if (state.view.kind === "collection" && state.view.id === id) go({ kind: "folder", root: 0, relative: "" });
+  } catch (error) { toastError(error); }
+}
+
+// Up or down among the collections a person made; Favorites stays first.
+export async function moveCollection(id, step) {
+  const ids = state.collections.filter((c) => !c.favorites).map((c) => c.id);
+  const at = ids.indexOf(id);
+  const to = at + step;
+  if (at < 0 || to < 0 || to >= ids.length) return;
+  [ids[at], ids[to]] = [ids[to], ids[at]];
+  try {
+    takeCollections((await post("/api/collections/reorder", { ids })).collections);
+  } catch (error) { toastError(error); }
+}
+
+// Which collections the selection is in, as checkboxes: ticked when every model is in one,
+// half-ticked when some are — left alone unless it is clicked — and a new one made on the spot.
+export function collectDialog(ids) {
+  const models = ids.map((id) => state.models.get(id)).filter(Boolean);
+  if (!models.length) return;
+  const line = (collection, fresh = false) => {
+    const inside = fresh ? 0 : models.filter((m) => inCollection(m, collection.id)).length;
+    const was = inside === 0 ? "none" : inside === models.length ? "all" : "some";
+    return `<label class="collect-row">
+      <input type="checkbox" data-collection="${collection.id}" data-was="${was}" ${was === "all" || fresh ? "checked" : ""}>
+      ${icon(collection.favorites ? "star" : "collection")}<span class="grow">${esc(collection.name)}</span>
+      ${was === "some" ? `<span class="small muted">${inside} of ${models.length}</span>` : ""}
+    </label>`;
+  };
+  const handle = modal({
+    title: models.length > 1 ? `Collections for ${plural(models.length, "model")}` : `Collections for ${models[0].filename}`,
+    body: `<div class="collect-list">${state.collections.map((c) => line(c)).join("")}</div>
+      <div class="collect-new">
+        <input data-role="new" placeholder="New collection" maxlength="80" spellcheck="false">
+        <button data-role="create">${icon("plus")}Create</button>
+      </div>
+      <div class="small muted">Nothing moves on disk: a collection only lists models.</div>`,
+    footer: `<button class="primary" data-role="ok">Done</button><button data-role="cancel">Cancel</button>`,
+    focus: '[data-role="ok"]',
+  });
+  const { dialog } = handle;
+  const list = dialog.querySelector(".collect-list");
+  for (const box of dialog.querySelectorAll('[data-was="some"]')) box.indeterminate = true;
+  const input = dialog.querySelector('[data-role="new"]');
+  const create = async () => {
+    const name = input.value.trim();
+    if (!name) { input.focus(); return; }
+    try {
+      const body = await post("/api/collections", { name });
+      takeCollections(body.collections);
+      list.insertAdjacentHTML("beforeend", line(body.collection, true));
+      input.value = "";
+    } catch (error) { toastError(error); }
+  };
+  dialog.querySelector('[data-role="create"]').onclick = create;
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); create(); }
+  });
+  dialog.querySelector('[data-role="cancel"]').onclick = () => handle.close(null);
+  dialog.querySelector('[data-role="ok"]').onclick = async () => {
+    handle.close(true);
+    const all = models.map((m) => m.id);
+    const changes = [];
+    for (const box of list.querySelectorAll("input[data-collection]")) {
+      if (box.indeterminate) continue;
+      const id = Number(box.dataset.collection);
+      if (box.checked && box.dataset.was !== "all") changes.push([id, true]);
+      if (!box.checked && box.dataset.was !== "none") changes.push([id, false]);
+    }
+    for (const [id, add] of changes) await collect(id, all, add, { quiet: true });
+    if (changes.length) {
+      const added = changes.filter(([, add]) => add).map(([id]) => collectionOf(id)?.name).filter(Boolean);
+      const removed = changes.filter(([, add]) => !add).map(([id]) => collectionOf(id)?.name).filter(Boolean);
+      const said = [added.length && `added to ${added.join(", ")}`, removed.length && `taken out of ${removed.join(", ")}`]
+        .filter(Boolean).join("; ");
+      toast(`${models.length > 1 ? plural(models.length, "model") : models[0].filename}: ${said}`);
+    }
+  };
 }
 
 // --- settings --------------------------------------------------------------------------------

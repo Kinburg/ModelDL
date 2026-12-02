@@ -31,8 +31,9 @@ from ..jobs import db
 from ..jobs.db import Database
 from ..jobs.library import Busy
 from ..jobs.manager import Manager
+from ..jobs.samples import Stopping
 from ..jobs.search import Filters, SearchError
-from ..library import details, erase, folders, previews, relocate, sidecar, workflows
+from ..library import details, erase, folders, previews, relocate, samples, sidecar, workflows
 from ..library.categories import ALIASES, Category
 from ..library.layout import adopt
 from ..settings import Settings
@@ -270,6 +271,20 @@ class PresetRequest(BaseModel):
     filters: dict[str, Any] | None = None
 
 
+class CollectionRequest(BaseModel):
+    name: str | None = Field(None, max_length=80)
+
+
+class CollectRequest(IdsRequest):
+    # True puts the models in; False takes them out. Never anything done to a file.
+    add: bool = True
+
+
+class SaveSamplesRequest(IdsRequest):
+    # Every model in the library, rather than a list of them: Settings' Save all.
+    all: bool = False
+
+
 class UiPatch(BaseModel):
     # Whatever the page wants to remember about how it was left. Bounded, because it is
     # written into the settings file on every change.
@@ -315,6 +330,8 @@ class SettingsPatch(BaseModel):
     blur_nsfw: bool | None = None
     workflow_dir: str | None = None
     preview_dir: str | None = None
+    samples_dir: str | None = None
+    save_samples: bool | None = None
     sidecar_dir: str | None = None
     write_compat_files: bool | None = None
     write_trigger_txt: bool | None = None
@@ -807,6 +824,11 @@ def create_app(settings: Settings, database: Database) -> FastAPI:
         directory = Path(settings.preview_dir or "previews")
         path = previews.cache_path(directory, url)
         if not path.exists():
+            # A sample saved for good stands in for any copy of it the cache lacks — not for
+            # a video's still, which it is not. No round trip, and none needed offline.
+            kept = None if still else await asyncio.to_thread(library.samples.saved, entry)
+            if kept is not None:
+                return FileResponse(kept, media_type=previews.media_type(kept), headers=IMAGE_CACHE)
             fetched = await previews.fetch(url, directory, images)
             if fetched is None:
                 raise HTTPException(502, "the preview could not be fetched")
@@ -1371,6 +1393,40 @@ def create_app(settings: Settings, database: Database) -> FastAPI:
                             headers={"Cache-Control": "no-cache"})
         raise HTTPException(404, "no picture for this model")
 
+    # --- samples saved for good -------------------------------------------------
+
+    @app.post("/api/samples/save")
+    async def save_samples(request: SaveSamplesRequest) -> dict[str, Any]:
+        """Save the samples of these models, or of every one, in the background."""
+        if not settings.fetch_previews:
+            raise HTTPException(409, "sample images are turned off in Settings")
+        ids = [m.id for m in database.list_models()] if request.all else request.ids
+        try:
+            return await library.save_samples(ids)
+        except Stopping as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.post("/api/samples/stop")
+    async def stop_samples() -> dict[str, bool]:
+        return {"stopping": library.samples.stop()}
+
+    @app.get("/api/samples")
+    async def samples_kept() -> dict[str, Any]:
+        """How many are saved and how much room they take, and the run under way."""
+        directory = library.samples.directory
+        count, size = await asyncio.to_thread(samples.usage, directory)
+        return {"count": count, "bytes": size, "dir": str(directory.resolve()),
+                "run": library.samples.state()}
+
+    @app.post("/api/samples/reveal")
+    async def reveal_samples() -> dict[str, bool]:
+        from ..desktop import open_system_path
+
+        directory = library.samples.directory
+        if not directory.is_dir():
+            raise HTTPException(404, "no sample has been saved yet")
+        return {"ok": open_system_path(str(directory.resolve()))}
+
     # --- the workflow inside a sample -------------------------------------------
     #
     # Named the way the pictures are: which model or download, and which of its samples by
@@ -1418,6 +1474,10 @@ def create_app(settings: Settings, database: Database) -> FastAPI:
     async def _look(entry: dict[str, Any], local: Path | None) -> workflows.Workflow | None:
         if entry.get("local"):
             return await asyncio.to_thread(_local_workflow, local) if local else None
+        # A saved sample is the picture as uploaded, on disk: read there, not fetched again.
+        kept = await asyncio.to_thread(library.samples.saved, entry)
+        if kept is not None:
+            return await asyncio.to_thread(workflows.read_file, kept)
         return await finder.find(str(entry["url"]), Path(settings.preview_dir or "previews"))
 
     async def _workflow_states(
@@ -1600,6 +1660,70 @@ def create_app(settings: Settings, database: Database) -> FastAPI:
     async def reorder_presets(request: ReorderRequest) -> dict[str, Any]:
         database.reorder_presets(request.ids)
         return {"presets": database.list_presets()}
+
+    # --- collections -----------------------------------------------------
+
+    def _collection(collection_id: int) -> dict[str, Any]:
+        found = database.get_collection(collection_id)
+        if found is None:
+            raise HTTPException(404, "no such collection")
+        return found
+
+    def _collection_name(name: str | None, renaming: int | None = None) -> str:
+        cleaned = " ".join((name or "").split())
+        if not cleaned:
+            raise HTTPException(400, "a collection needs a name")
+        # Two called the same are two rows in the sidebar nobody can tell apart.
+        for other in database.list_collections():
+            if other["id"] != renaming and other["name"].casefold() == cleaned.casefold():
+                raise HTTPException(409, f"there is a collection called {other['name']} already")
+        return cleaned
+
+    def _collections_changed() -> dict[str, Any]:
+        """Every open page hears it — a second window's sidebar included."""
+        collections = database.list_collections()
+        manager.emit({"type": "collections", "collections": collections})
+        return {"collections": collections}
+
+    @app.get("/api/collections")
+    async def list_collections() -> dict[str, Any]:
+        return {"collections": database.list_collections()}
+
+    @app.post("/api/collections")
+    async def add_collection(request: CollectionRequest) -> dict[str, Any]:
+        collection = database.add_collection(_collection_name(request.name))
+        return {"collection": collection, **_collections_changed()}
+
+    @app.put("/api/collections/{collection_id}")
+    async def rename_collection(collection_id: int, request: CollectionRequest) -> dict[str, Any]:
+        if _collection(collection_id)["favorites"]:
+            raise HTTPException(409, "Favorites keeps its name")
+        database.rename_collection(collection_id, _collection_name(request.name, collection_id))
+        return _collections_changed()
+
+    @app.delete("/api/collections/{collection_id}")
+    async def delete_collection(collection_id: int) -> dict[str, Any]:
+        """The collection goes; every model in it stays where it is."""
+        if _collection(collection_id)["favorites"]:
+            raise HTTPException(409, "Favorites cannot be deleted")
+        inside = [m for m, ids in database.memberships().items() if collection_id in ids]
+        database.delete_collection(collection_id)
+        library.announce_models(inside)
+        return _collections_changed()
+
+    @app.post("/api/collections/reorder")
+    async def reorder_collections(request: ReorderRequest) -> dict[str, Any]:
+        database.reorder_collections(request.ids)
+        return _collections_changed()
+
+    @app.post("/api/collections/{collection_id}/models")
+    async def collect_models(collection_id: int, request: CollectRequest) -> dict[str, Any]:
+        """Put models in a collection, or take them out of it. Nothing moves on disk."""
+        _collection(collection_id)
+        change = database.collect if request.add else database.uncollect
+        changed = change(collection_id, request.ids)
+        library.announce_models(changed)
+        return {"changed": changed, **_collections_changed()}
 
     @app.get("/api/civitai/versions/{version_id}/previews")
     async def found_previews(version_id: int) -> dict[str, Any]:

@@ -44,7 +44,7 @@ from ..core import polite
 from ..core.diskinfo import free_bytes
 from ..core.errors import SfdError
 from ..core.types import FileIdentity
-from ..library import details, erase, fingerprint, folders, links, relocate, sidecar, versions
+from ..library import details, erase, fingerprint, folders, links, previews, relocate, sidecar, versions
 from ..library import lookup as online
 from ..library import scan as scanning
 from ..library.categories import ALIASES, Category
@@ -54,6 +54,7 @@ from ..providers.registry import source_url
 from ..settings import Settings
 from . import db
 from .db import Database, Model, Task, path_key
+from .samples import SampleSaver
 
 HASH_BLOCK = 8 * 1024 * 1024
 PROGRESS_INTERVAL = 0.4
@@ -121,6 +122,8 @@ class Library:
         # pressed during it would otherwise ask every service everything twice.
         self._update_run: dict[str, Any] | None = None
         self._update_stop = False
+        # Sample pictures being saved for good — see jobs/samples.py.
+        self.samples = SampleSaver(settings, emit, self._http)
         self._closing = False
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -142,6 +145,7 @@ class Library:
             self._job_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._job_task
+        await self.samples.close()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -192,12 +196,17 @@ class Library:
         text = folder.as_posix()
         return best[0], "" if text == "." else text
 
-    def summary(self, model: Model) -> dict[str, Any]:
+    def summary(self, model: Model, member_of: dict[int, list[int]] | None = None) -> dict[str, Any]:
+        """What the page lists for a model. `member_of` is every model's collections, read
+        once by a caller listing many, instead of asked for one model at a time."""
         data = model.to_json()
         data["root"], data["relative"] = self.placement(model.path)
         data["busy"] = model.id in self._busy
         # Whether there is somewhere to download it from again, should it go.
         data["source"] = bool((model.identity or {}).get("provider"))
+        data["collections"] = (
+            member_of.get(model.id, []) if member_of is not None else self.db.collections_of(model.id)
+        )
         return data
 
     def roots_json(self) -> list[dict[str, Any]]:
@@ -238,15 +247,18 @@ class Library:
         return sorted(listed.values(), key=lambda f: (f["root"], f["relative"].lower()))
 
     def snapshot(self) -> dict[str, Any]:
+        member_of = self.db.memberships()
         return {
             "roots": self.roots_json(),
             "folders": self.folders_json(),
-            "models": [self.summary(m) for m in self.db.list_models()],
+            "models": [self.summary(m, member_of) for m in self.db.list_models()],
+            "collections": self.db.list_collections(),
             "synced_at": self.synced_at,
             "sep": os.sep,
             "hidden": list(self.settings.exclude_dirs),
             "job": self.job_state(),
             "update_check": self.update_state(),
+            "samples": self.samples.state(),
         }
 
     # --- keeping up with the disk -------------------------------------------
@@ -544,6 +556,8 @@ class Library:
             or model.note
             or model.identified
             or (model.record and Path(model.record).is_file())
+            # Put in a collection by someone: a missing one stays, grey, in it.
+            or self.db.collections_of(model.id)
         )
 
     def _model_from_task(
@@ -628,13 +642,21 @@ class Library:
         )
         self.db.retarget_tasks(model.id, dest=str(path), filename=path.name)
 
+    def announce_models(self, model_ids: Iterable[int]) -> None:
+        """Tell every open page about several models at once — one message for them all,
+        or a reload when there are too many for that to be the cheaper way."""
+        self._announce(model_ids, ())
+
     def _announce(self, changed: Iterable[int], removed: Iterable[int]) -> None:
         changed, removed = set(changed), set(removed)
         if len(changed) + len(removed) > BULK:
             self.emit({"type": "library"})
             return
         if changed:
-            summaries = [self.summary(m) for m in map(self.db.get_model, sorted(changed)) if m]
+            member_of = self.db.memberships()
+            summaries = [
+                self.summary(m, member_of) for m in map(self.db.get_model, sorted(changed)) if m
+            ]
             if summaries:
                 self.emit({"type": "models", "models": summaries})
         for model_id in removed:
@@ -1119,6 +1141,7 @@ class Library:
                 "confidence": other.confidence, "reason": other.reason,
                 "base_model": other.base_model, "lookup": other.lookup, "updates": other.updates,
             }
+        self.db.carry_collections(other.id, model.id)
         self.db.delete_model(other.id)
         for task in self.db.tasks_for_model(other.id):
             self.db.update(task.id, model_id=model.id)
@@ -1772,6 +1795,25 @@ class Library:
                 await sidecar.fetch_preview(path, model.meta, self._http())
         self.db.update_model(model_id, sniffed_mtime=None)
         self.inspect_soon()
+
+    # --- samples kept for good ----------------------------------------------
+
+    async def save_samples(self, model_ids: Iterable[int]) -> dict[str, int]:
+        """Save the sample pictures of each of these, in the background. Answered with how
+        many pictures were queued, how many were saved already, and how many of the models
+        came with none to save."""
+        groups: list[list[dict[str, Any]]] = []
+        without = 0
+        for model in map(self.db.get_model, model_ids):
+            if model is None:
+                continue
+            entries = previews.entries(model.meta)
+            if entries:
+                groups.append(entries)
+            else:
+                without += 1
+        answer = await self.samples.add(groups) if groups else {"queued": 0, "saved": 0}
+        return {**answer, "without": without, "models": len(groups)}
 
     # --- newer versions -----------------------------------------------------
 

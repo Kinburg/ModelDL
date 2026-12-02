@@ -20,6 +20,8 @@ export const state = {
   moving: null,
   // The check for newer versions under way — how far it has got — or null.
   updateCheck: null,
+  // Samples being saved for good, while a run of them is under way.
+  samplesRun: null,
   // Services that asked for a pause, by name: when it ends, in ms since the epoch.
   slowDown: {},
   // Which list the middle pane shows. `folder` carries a root and a place inside it.
@@ -40,6 +42,9 @@ export const state = {
   // Which copy to keep in each set of duplicates, by the set's key, when it is not the one
   // the library suggests.
   keepers: new Map(),
+  // Favorites first, then the collections a person made, in sidebar order. Each model lists
+  // the ids of the ones it is in, so what is in which is worked out here from the models.
+  collections: [],
   // Searches of Civitai kept as presets, the authors hidden from them, and what the filters
   // offer — Civitai's list of base models, asked for the first time a search is opened.
   civitai: { presets: [], hidden: [], options: null, loaded: false },
@@ -232,6 +237,17 @@ export const activeTasks = () => [...state.tasks.values()].filter((t) => !t.arch
 export const missingModels = () => [...state.models.values()].filter((m) => m.state === "missing");
 export const unidentifiedModels = () => [...state.models.values()].filter(
   (m) => m.origin === "found" && !m.identified && m.state === "present");
+
+// --- collections ----------------------------------------------------------------------------
+
+export const collectionOf = (id) => state.collections.find((c) => c.id === id) || null;
+export const favoritesId = () => state.collections.find((c) => c.favorites)?.id ?? null;
+export const inCollection = (model, id) => (model.collections || []).includes(id);
+export const isFavorite = (model) => {
+  const id = favoritesId();
+  return id !== null && inCollection(model, id);
+};
+export const modelsInCollection = (id) => [...state.models.values()].filter((m) => inCollection(m, id));
 
 // --- newer versions -------------------------------------------------------------------------
 

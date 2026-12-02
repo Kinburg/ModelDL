@@ -59,6 +59,14 @@ function workSummary() {
       <span class="track mini" aria-hidden="true"><span class="fill" style="width:${share}%"></span></span>
       <button class="mini" data-status="stop-updates">${check.stopping ? "stopping…" : "Stop"}</button></span>`);
   }
+  const saving = state.samplesRun;
+  if (saving && saving.running) {
+    const share = saving.total ? Math.round((saving.done / saving.total) * 100) : 0;
+    const size = saving.bytes ? ` · ${fmtBytes(saving.bytes)}` : "";
+    bits.push(`<span class="status-item busy" title="Sample pictures and videos, kept for good at full size">${icon("image")}Saving samples · ${saving.done} of ${saving.total}${size}
+      <span class="track mini" aria-hidden="true"><span class="fill" style="width:${share}%"></span></span>
+      <button class="mini" data-status="stop-samples">${saving.stopping ? "stopping…" : "Stop"}</button></span>`);
+  }
   const job = state.jobs.current;
   if (job) {
     const verb = { identify: "Identifying", verify: "Verifying", hash: "Hashing" }[job.kind] || "Hashing";
@@ -100,6 +108,7 @@ export function wireStatus() {
     if (what === "stop-jobs") act.stopJobs();
     if (what === "updates") act.go({ kind: "updates" });
     if (what === "stop-updates" && state.updateCheck?.running && !state.updateCheck.stopping) act.stopUpdateCheck();
+    if (what === "stop-samples" && state.samplesRun?.running && !state.samplesRun.stopping) act.stopSamples();
     if (what === "stop-move" && state.moving && !state.moving.stopping) {
       state.moving.stopping = true;
       renderStatus();

@@ -12,7 +12,7 @@ import {
 import { icon, kindIcon } from "./icons.js";
 import {
   state, invalidate, onRender, modelsIn, folderLabel, placementOf, activeTasks, selectedModels,
-  standingOf, versionsHere,
+  standingOf, versionsHere, isFavorite, collectionOf,
 } from "./store.js";
 import { menuFrom } from "./menu.js";
 import { covered, openLightbox, previewSrc, previewPair, previewsOf, flash } from "./lightbox.js";
@@ -254,9 +254,18 @@ function modelPanel(id) {
   const identified = model.identified;
   const title = model.title && model.title !== name
     ? `<div class="insp-title">${esc(model.title)}${model.version_name ? ` <span class="muted">/ ${esc(model.version_name)}</span>` : ""}</div>` : "";
+  const fav = isFavorite(model);
+  const star = `<button class="icon-button star ${fav ? "on" : ""}" data-do="favorite" aria-pressed="${fav}"
+      title="${fav ? "In Favorites — click to take it out" : "Add to Favorites"} (F)">${icon("star", fav ? "fav" : "")}</button>`;
   const nameBlock = renaming === id
     ? `<div class="insp-name editing"><input data-role="rename" value="${esc(stemOf(name))}" spellcheck="false"><span class="suffix">${esc(suffixOf(name))}</span></div>`
-    : `<div class="insp-name"><span class="name-text ${missing ? "muted" : ""}" data-do="${missing ? "" : "rename"}" title="${missing ? "" : "Click or press F2 to rename"}">${esc(name)}</span></div>`;
+    : `<div class="insp-name"><span class="name-text ${missing ? "muted" : ""}" data-do="${missing ? "" : "rename"}" title="${missing ? "" : "Click or press F2 to rename"}">${esc(name)}</span>${star}</div>`;
+  // The collections it is in besides Favorites, which the star already says.
+  const own = (model.collections || []).map(collectionOf).filter((c) => c && !c.favorites);
+  const collections = `<div class="insp-collections">
+      ${own.map((c) => `<button class="chip collection" data-open-collection="${c.id}" title="Open the collection">${icon("collection")}${esc(c.name)}</button>`).join("")}
+      <button class="link-button small" data-do="collect" title="Collections list models without moving them">${own.length ? "Change…" : "Add to a collection…"}</button>
+    </div>`;
 
   const history = d.history || [];
   const first = history[history.length - 1];
@@ -305,6 +314,7 @@ function modelPanel(id) {
       ${nameBlock}
       ${title}
       <div class="chips">${chips(model)}</div>
+      ${collections}
       ${missing ? "" : `<div class="insp-actions">
         <button data-do="reveal" title="Show in Explorer">${icon("external")}Show</button>
         <button data-do="move">${icon("move")}Move to…</button>
@@ -349,6 +359,8 @@ async function wireModel(holder, id) {
     if (relink) { await act.relinkModel(id, Number(relink.dataset.relink)); return; }
     const show = event.target.closest("[data-show]");
     if (show) { act.showModel(Number(show.dataset.show)); return; }
+    const group = event.target.closest("[data-open-collection]");
+    if (group) { act.go({ kind: "collection", id: Number(group.dataset.openCollection) }, { keepSelection: true }); return; }
     const opener = event.target.closest("[data-open]");
     if (opener) {
       if (opener.classList.contains("covered")) {
@@ -373,6 +385,8 @@ async function wireModel(holder, id) {
     else if (what === "online") act.findOnline(id);
     else if (what === "separate") act.separateModels([id]);
     else if (what === "forget") act.forgetModels([id]);
+    else if (what === "favorite") act.toggleFavorite([id]);
+    else if (what === "collect") act.collectDialog([id]);
     else if (what === "bring-back") act.bringBack(id);
     else if (what === "download-update") act.downloadUpdate([id]);
     else if (what === "skip-update") act.skipUpdate([id]);
@@ -591,6 +605,11 @@ function multiPanel(keys) {
     buttons.push(`<button data-multi="identify">${icon("hash")}Identify</button>`);
     buttons.push(`<button data-multi="updates">${icon("update")}Check for newer versions</button>`);
   }
+  if (models.length) {
+    const starred = models.every(isFavorite);
+    buttons.push(`<button data-multi="favorite">${icon("star", starred ? "fav" : "")}${starred ? "Remove from Favorites" : "Add to Favorites"}</button>`);
+    buttons.push(`<button data-multi="collect">${icon("collection")}Add to collection…</button>`);
+  }
   if (tasks.length && state.view.kind === "history") buttons.push(`<button class="danger" data-multi="unhistory">${icon("x")}Remove from the history</button>`);
   if (tasks.length && state.view.kind === "downloads") buttons.push(`<button class="danger" data-multi="remove">${icon("x")}Remove from the list</button>`);
   const danger = [];
@@ -621,6 +640,8 @@ function wireMulti(holder) {
     if (what === "move") act.moveModelsDialog(present);
     if (what === "identify") act.identify(models.filter(canIdentify).map((m) => m.id));
     if (what === "updates") act.checkUpdates(models.map((m) => m.id));
+    if (what === "favorite") act.toggleFavorite(models.map((m) => m.id));
+    if (what === "collect") act.collectDialog(models.map((m) => m.id));
     if (what === "delete") act.deleteModels(present);
     if (what === "forget") act.forgetModels(models.filter((m) => m.state === "missing").map((m) => m.id));
     if (what === "again") act.downloadAllAgain(models.filter((m) => m.state === "missing").map((m) => m.id));

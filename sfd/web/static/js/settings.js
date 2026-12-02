@@ -9,9 +9,10 @@ import { toastError } from "./toasts.js";
 import * as act from "./actions.js";
 
 const FIELDS = ["profile", "connections", "concurrent_downloads", "disk_kind", "sidecar_dir",
-  "queue_position", "max_speed_kb", "download_dir", "workflow_dir"];
+  "queue_position", "max_speed_kb", "download_dir", "workflow_dir", "samples_dir"];
 const CHECKS = ["group_by_base_model", "smart_placement", "verify_hash", "write_sidecars", "write_compat_files",
-  "write_trigger_txt", "auto_start", "auto_retry", "fetch_previews", "blur_nsfw", "check_updates_on_start"];
+  "write_trigger_txt", "auto_start", "auto_retry", "fetch_previews", "blur_nsfw", "check_updates_on_start",
+  "save_samples"];
 
 let dirty = false;
 
@@ -106,10 +107,20 @@ export function renderSettings() {
           ${field("sidecar_dir", "Keep records in", browse("sidecar_dir", "empty = beside each model"), "A folder collects them, mirroring the library's folders")}
           ${field("write_compat_files", "Also .civitai.info and a preview", check("write_compat_files"), "Read by the A1111 and ComfyUI model managers, beside the model")}
           ${field("write_trigger_txt", "Trigger words as .txt", check("write_trigger_txt"), "Loaders paste this file into the prompt, so it holds the trigger words and nothing else")}
+        </div>
+      </section>
+      <section>
+        <h3>Sample images</h3>
+        <div class="grid">
           ${field("fetch_previews", "Sample images", check("fetch_previews"), "The pictures a model is published with, and the prompts that made them")}
           ${field("blur_nsfw", "Cover adult samples", check("blur_nsfw"), "Uncovered by a click, until the app is restarted")}
           ${field("workflow_dir", "Save workflows to", browse("workflow_dir", workflowPlaceholder()), "Where Save in the sample viewer puts the ComfyUI workflow a picture carries, named after its model: lenovo_qwen21 - sample 2.json. Empty: ComfyUI's own workflows folder, when a library folder is the models folder of a ComfyUI install")}
+          ${field("save_samples", "Save samples of new downloads", check("save_samples"), "Each finished download's pictures and videos are kept for good at full size, in the folder below — shown from there, offline too, and still there after their author takes them down. Off: only Save samples, in a model's or a folder's menu, saves any")}
+          ${field("samples_dir", "Keep saved samples in", browse("samples_dir", "samples, in this app's own folder"), "Changing it moves nothing already saved")}
         </div>
+        <div class="root-row quiet">${icon("image")}<div class="root-main"><div class="small muted" data-role="samples-info">…</div></div>
+          <button class="icon-button" data-role="samples-reveal" title="Show in Explorer">${icon("external")}</button></div>
+        <button data-role="samples-all" title="Every model's pictures and videos, at full size. What is saved already is not fetched again">${icon("save")}Save the samples of the whole library</button>
       </section>
       <section>
         <h3>Accounts</h3>
@@ -120,13 +131,25 @@ export function renderSettings() {
       </section>
       <section>
         <h3>This app's own files</h3>
-        <p class="small muted">These settings, the download history and the cache of sample pictures are kept in this folder.</p>
+        <p class="small muted">These settings, the download history, the cache of sample pictures and — unless another folder is chosen for them — the saved samples are kept in this folder.</p>
         <div class="root-row quiet">${icon("drive")}<div class="root-main mono">${esc(state.settings.data_dir || "")}</div>
           <button class="icon-button" data-role="data-dir" title="Show in Explorer">${icon("external")}</button></div>
       </section>
     </div>`;
   fill(holder);
   wire(holder);
+  refreshSamples();
+}
+
+// How many samples are saved and how much room they take, in the form if it is up.
+export async function refreshSamples() {
+  const line = document.querySelector('#settings-form [data-role="samples-info"]');
+  if (!line) return;
+  let kept;
+  try { kept = await get("/api/samples"); } catch { line.textContent = ""; return; }
+  line.innerHTML = kept.count
+    ? `${kept.count} saved · ${fmtBytes(kept.bytes)} — <span class="mono">${esc(kept.dir)}</span>`
+    : `None saved yet — they will go to <span class="mono">${esc(kept.dir)}</span>`;
 }
 
 function fill(holder) {
@@ -173,6 +196,7 @@ function wire(holder) {
       patch[key] = input.type === "number" ? Number(input.value || 0) : input.value;
     }
     if (!patch.download_dir) patch.download_dir = "downloads";
+    if (!patch.samples_dir) patch.samples_dir = "samples";
     for (const key of CHECKS) patch[key] = holder.querySelector(`[data-check="${key}"]`).checked;
     for (const input of holder.querySelectorAll("[data-token]")) {
       if (input.value) patch[input.dataset.token] = input.value;
@@ -184,6 +208,7 @@ function wire(holder) {
       saved.textContent = "Saved";
       saved.className = "small ok";
       fill(holder);
+      refreshSamples();
       await act.loadLibrary();
     } catch (error) { toastError(error); }
   };
@@ -203,6 +228,8 @@ function wire(holder) {
     const unhide = event.target.closest("[data-unhide]");
     if (unhide) { await act.unhideFolder(Number(unhide.dataset.unhide)); renderSettings(); return; }
     if (event.target.closest('[data-role="data-dir"]')) { post("/api/data-dir/reveal").catch(toastError); return; }
+    if (event.target.closest('[data-role="samples-reveal"]')) { post("/api/samples/reveal").catch(toastError); return; }
+    if (event.target.closest('[data-role="samples-all"]')) { act.saveSamples([], { all: true }); return; }
     const browseButton = event.target.closest("[data-browse]");
     if (browseButton) {
       const input = holder.querySelector(`[data-field="${browseButton.dataset.browse}"]`);
@@ -225,6 +252,8 @@ function wire(holder) {
     }
   });
 }
+
+document.addEventListener("samples-saved", () => refreshSamples());
 
 // Leaving the page with changes nobody saved is asked about, once, rather than done.
 state.leaving = () => {

@@ -8,6 +8,7 @@
   --ok: #4ec98a; --ok-bg: rgba(78, 201, 138, .12);
   --warn: #e3b341; --warn-bg: rgba(227, 179, 65, .11);
   --bad: #f2606a; --bad-bg: rgba(242, 96, 106, .12);
+  --star: #f0c24b;
   --bar: #2b3240; --hover: rgba(255, 255, 255, .035); --selected: rgba(91, 157, 255, .15);
   --radius: 7px;
   --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -131,7 +132,7 @@ body.resizing * { user-select: none !important; }
 .tree-row.ghost .tree-name { color: var(--faint); }
 .tree-row.top { margin-top: 4px; }
 .tree-row.top .tree-name { font-weight: 600; }
-.tree-row.drop { border-color: var(--accent); background: var(--accent-bg); }
+.tree-row.drop, .side-item.drop { border-color: var(--accent); background: var(--accent-bg); }
 .twisty { width: 18px; height: 18px; padding: 0; justify-content: center; background: none; border: none; color: var(--muted); }
 .twisty:disabled { opacity: 1; cursor: pointer; }
 .twisty .i { width: 14px; height: 14px; }
@@ -259,6 +260,9 @@ a.button.mini { padding: 1px 8px; font-size: 12px; }
 .mark.note { color: var(--warn); }
 .mark.accent { color: var(--accent); }
 .mark.warn { color: var(--warn); }
+/* Favorites: a filled star wherever it says "this one is in them". */
+.i.fav, .mark.fav .i { fill: currentColor; }
+.i.fav, .mark.fav, .side-item .i.fav, .side-item.on .i.fav { color: var(--star); }
 .state {
   font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px; padding: 0 7px; border-radius: 20px;
   border: 1px solid var(--line); color: var(--muted); white-space: nowrap; flex: none;
@@ -307,6 +311,19 @@ body.drop-link #center::after {
 .name-text[data-do="rename"]:hover { border-bottom-color: var(--faint); }
 .insp-name.editing input { flex: 1; font-weight: 600; font-size: 14px; padding: 3px 7px; }
 .insp-name .suffix { color: var(--muted); font-family: var(--mono); font-size: 12px; font-weight: 400; }
+.insp-name .star { margin-left: auto; align-self: center; }
+.insp-name .star.on { color: var(--star); }
+.insp-collections { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: -4px; }
+button.chip.collection { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border: 1px solid var(--line); }
+button.chip.collection:hover { color: var(--text); }
+.chip.collection .i { width: 12px; height: 12px; }
+.list-title-icon { display: inline-flex; margin-right: 6px; }
+.collect-list { display: flex; flex-direction: column; gap: 1px; margin-bottom: 12px; max-height: 50vh; overflow-y: auto; }
+.collect-row { display: flex; align-items: center; gap: 9px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+.collect-row:hover { background: var(--hover); }
+.collect-row .i { color: var(--muted); }
+.collect-new { display: flex; gap: 6px; margin-bottom: 10px; }
+.collect-new input { flex: 1; }
 .insp-title { color: var(--muted); margin-top: -6px; }
 .insp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .insp-actions button, .insp-actions a.button { padding: 4px 10px; font-size: 12.5px; }

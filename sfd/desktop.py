@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -81,18 +82,33 @@ def _open_window() -> Any:
 
 MODEL_PATTERNS = ("*.safetensors", "*.sft", "*.ckpt", "*.pt", "*.pth", "*.gguf", "*.bin", "*.onnx")
 
+# An owner for the PowerShell dialogs that stays above every other window. Without one the
+# dialog belongs to a process that has no window of its own, and Windows opens it behind
+# whatever is in front -- the app, or the browser in browser mode. Nobody sees it, and the
+# lock above keeps every later click waiting on it for as long as it sits there.
+_PS_OWNER = (
+    "$owner = New-Object System.Windows.Forms.Form -Property "
+    "@{TopMost = $true; ShowInTaskbar = $false}; "
+)
 
-def _pick_file(initial_dir: str, window: Any) -> str | None:
+
+def _start_folder(initial_dir: str) -> str:
+    """The folder a dialog opens in: the one asked for, the nearest one above it that still
+    exists, or "" when there is nothing to go on -- no library yet, on a first run."""
     folder = Path(initial_dir) if initial_dir else None
     while folder is not None and not folder.exists() and folder.parent != folder:
         folder = folder.parent
-    init_path = str(folder.resolve()) if folder is not None and folder.exists() else ""
+    return str(folder.resolve()) if folder is not None and folder.exists() else ""
+
+
+def _pick_file(initial_dir: str, window: Any) -> str | None:
+    init_path = _start_folder(initial_dir)
 
     if window is not None:
         try:
             result = window.create_file_dialog(
                 webview.OPEN_DIALOG,
-                directory=init_path or "",
+                directory=init_path or str(Path.home()),
                 allow_multiple=False,
                 file_types=(f"Model files ({';'.join(MODEL_PATTERNS)})", "All files (*.*)"),
             )
@@ -129,10 +145,11 @@ def _pick_file(initial_dir: str, window: Any) -> str | None:
                 "-Command",
                 (
                     "Add-Type -AssemblyName System.Windows.Forms; "
+                    + _PS_OWNER +
                     "$f = New-Object System.Windows.Forms.OpenFileDialog; "
                     f"$f.InitialDirectory = '{safe_init}'; "
                     f"$f.Filter = 'Model files|{patterns}|All files|*.*'; "
-                    "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+                    "if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
                     "Write-Output $f.FileName }"
                 ),
             ]
@@ -152,14 +169,18 @@ def _pick_file(initial_dir: str, window: Any) -> str | None:
 
 
 def _pick_folder(initial_dir: str, window: Any) -> str | None:
-    init_path = str(Path(initial_dir).resolve()) if initial_dir and Path(initial_dir).exists() else ""
+    init_path = _start_folder(initial_dir)
 
     # 1. Use pywebview window dialog if available
     if window is not None:
         try:
+            # Always a string. pywebview runs `os.path.exists()` on it before anything else,
+            # and None makes that raise -- which, caught below, used to send every first run
+            # (no library folder yet, so nothing to start in) to the PowerShell dialog, which
+            # opened behind the window. "Add folder" did nothing anyone could see.
             result = window.create_file_dialog(
                 webview.FOLDER_DIALOG,
-                directory=init_path or None,
+                directory=init_path or str(Path.home()),
             )
             if result:
                 # pywebview returns a tuple/list of strings
@@ -198,10 +219,11 @@ def _pick_folder(initial_dir: str, window: Any) -> str | None:
                 "-Command",
                 (
                     "Add-Type -AssemblyName System.Windows.Forms; "
+                    + _PS_OWNER +
                     "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
                     f"$f.SelectedPath = '{safe_init}'; "
                     "$f.Description = 'Select Folder'; "
-                    "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+                    "if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
                     "Write-Output $f.SelectedPath }"
                 ),
             ]
@@ -442,6 +464,176 @@ def fit_to_screen(width: int, height: int) -> tuple[int, int]:
         return width, height
 
 
+# --- where the window was left ------------------------------------------------------------
+
+# x, y, width, height, in the window system's own pixels.
+Rect = tuple[int, int, int, int]
+
+# How much of the top of a window has to be on a screen for it to count as being there: a
+# strip of title bar wide enough to grab and drag it by.
+TITLE_BAR = 32
+GRIP = 100
+
+
+def placement(saved: Any, areas: list[Rect]) -> Rect | None:
+    """Where a remembered window goes back to, kept on a screen that is still there.
+
+    `saved` is what `window_record` wrote last time and `areas` are the working areas of the
+    screens connected now, both in the pixels the window system itself uses. Nothing is
+    converted on the way in or out, so a display at 150% gets back exactly the size it gave.
+
+    None means open where a new window would: nothing was saved, what was saved is not a
+    window, or its title bar is on no screen any more -- a monitor unplugged since, say --
+    and a window put there could not even be dragged back. A window that is merely too big
+    for its screen now, or hangs off an edge, is shrunk and moved onto it instead.
+    """
+    if not isinstance(saved, dict):
+        return None
+    try:
+        x, y, width, height = (int(saved[key]) for key in ("x", "y", "width", "height"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+
+    def grip(area: Rect) -> int:
+        ax, ay, aw, ah = area
+        across = min(x + width, ax + aw) - max(x, ax)
+        down = min(y + TITLE_BAR, ay + ah) - max(y, ay)
+        return across * down if across >= min(GRIP, width) and down > 0 else 0
+
+    best = max(areas, key=grip, default=None)
+    if best is None or grip(best) == 0:
+        return None
+    ax, ay, aw, ah = best
+    width, height = min(width, aw), min(height, ah)
+    x = min(max(x, ax), ax + aw - width)
+    y = min(max(y, ay), ay + ah - height)
+    return x, y, width, height
+
+
+def window_record(state: str, bounds: Rect, restore: Rect, was_maximized: bool) -> dict[str, Any] | None:
+    """What to remember of a window as it closes: the size and place it has when it is
+    neither maximized nor minimized, and whether it was maximized.
+
+    Closed maximized, its own bounds are the whole screen, and keeping those would lose the
+    size it goes back to when un-maximized; that one is `restore`. Closed minimized -- from
+    the taskbar -- it is the same, and whether it was maximized before is `was_maximized`.
+    """
+    if state == "Normal":
+        rect, maximized = bounds, False
+    else:
+        rect, maximized = restore, state == "Maximized" or (state == "Minimized" and was_maximized)
+    x, y, width, height = (int(value) for value in rect)
+    if width <= 0 or height <= 0:
+        return None
+    return {"x": x, "y": y, "width": width, "height": height, "maximized": bool(maximized)}
+
+
+def _rect(rectangle: Any) -> Rect:
+    return int(rectangle.X), int(rectangle.Y), int(rectangle.Width), int(rectangle.Height)
+
+
+def work_areas() -> list[Rect]:
+    """The working area of every screen connected now, in the pixels the form's bounds are in.
+
+    Asked of Windows itself rather than of WinForms' `Screen`, which keeps the first answer
+    it gave. pywebview asks it before the process has declared itself DPI-aware, so on a
+    display at 150% it goes on reporting two-thirds of the real size -- and a window put
+    back inside that was pushed up and in, off where it had been left.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    # A user32 of our own, so the argtypes set here touch nobody else's calls.
+    user32 = ctypes.WinDLL("user32")
+    found_one = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+    )
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), found_one, wintypes.LPARAM]
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+
+    areas: list[Rect] = []
+
+    def found(monitor: Any, _dc: Any, _rect: Any, _data: Any) -> bool:
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            work = info.rcWork
+            areas.append((work.left, work.top, work.right - work.left, work.bottom - work.top))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, found_one(found), 0)
+    return areas
+
+
+class WindowMemory:
+    """Opens the window the way it was left, and notes how it is left this time.
+
+    pywebview has no notion of either, and its own sizes and screens are not in the same
+    pixels on a display at anything but 100%, so one cannot be checked against the other.
+    This works on the WinForms form underneath instead, and on the screens as Windows
+    reports them (`work_areas`), which are in the form's own pixels -- so Windows only.
+    Both handlers run on the UI thread: `before_show` once the form exists and before it is
+    shown, `closing` while it still has its last size.
+    """
+
+    def __init__(self, saved: Any) -> None:
+        self.saved = saved if isinstance(saved, dict) else None
+        self.record: dict[str, Any] | None = None
+        self._maximized = bool(self.saved and self.saved.get("maximized"))
+
+    def attach(self, window: Any) -> None:
+        window.events.before_show += self._restore
+        window.events.maximized += self._on_maximized
+        window.events.restored += self._on_restored
+        window.events.closing += self._note
+
+    def _on_maximized(self) -> None:
+        self._maximized = True
+
+    def _on_restored(self) -> None:
+        # Back to normal from maximized or from minimized. A window minimized while
+        # maximized comes back maximized, and that raises `maximized` again instead.
+        self._maximized = False
+
+    def _restore(self, window: Any) -> None:
+        if self.saved is None:
+            return
+        try:
+            # Already loaded: pywebview's WinForms backend imported both to build the form.
+            import System.Windows.Forms as WinForms  # type: ignore[import-not-found]
+            from System.Drawing import Rectangle  # type: ignore[import-not-found]
+
+            form = window.native
+            spot = placement(self.saved, work_areas())
+            if spot is None:
+                return
+            form.StartPosition = WinForms.FormStartPosition.Manual
+            form.Bounds = Rectangle(*spot)
+            if self.saved.get("maximized"):
+                form.WindowState = WinForms.FormWindowState.Maximized
+        except Exception:  # noqa: BLE001 - opening where a new window would is fine too
+            pass
+
+    def _note(self, window: Any) -> None:
+        try:
+            form = window.native
+            self.record = window_record(
+                str(form.WindowState), _rect(form.Bounds), _rect(form.RestoreBounds), self._maximized
+            )
+        except Exception:  # noqa: BLE001 - nothing new to remember; the last one stands
+            pass
+
+
 def launch_desktop(
     app: FastAPI,
     host: str = "127.0.0.1",
@@ -452,8 +644,15 @@ def launch_desktop(
     height: int = 860,
     debug: bool = False,
     sock: socket.socket | None = None,
+    window_state: Any = None,
+    on_close: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
-    """Launch the FastAPI server and open the native pywebview desktop window."""
+    """Launch the FastAPI server and open the native pywebview desktop window.
+
+    `window_state` is how the window was left last time, as `on_close` was handed it then;
+    `on_close` gets this run's once the window is closed and the server has stopped, so
+    nothing else is writing the settings by then.
+    """
     if not is_gui_available():
         raise RuntimeError(
             "pywebview is not installed. Install it with: pip install pywebview"
@@ -482,10 +681,13 @@ def launch_desktop(
         text_select=True,
     )
     api.set_window(window)
+    memory = WindowMemory(window_state)
 
     try:
         # On Windows, EdgeChromium (WebView2) provides full modern web support
         gui = "edgechromium" if sys.platform == "win32" else None
+        if gui == "edgechromium":
+            memory.attach(window)
         if gui == "edgechromium" and not debug:
             # In debug the menu is already there, and there it is the whole browser one,
             # Inspect included -- which is the point of debug and not ours to trim.
@@ -496,4 +698,9 @@ def launch_desktop(
         server_thread.stop()
         server_thread.join(timeout=3.0)
 
+    if on_close is not None and memory.record is not None:
+        try:
+            on_close(memory.record)
+        except Exception:  # noqa: BLE001 - the app has closed; this must not reopen it in a browser
+            pass
     return 0

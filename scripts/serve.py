@@ -135,8 +135,19 @@ def main() -> int:
         return 0
 
     # Mode 3: Native desktop standalone window (default)
+    def remember_window(record: dict) -> None:
+        # Kept with the panes' widths and the open folders: how the window was left.
+        settings.ui = {**(settings.ui or {}), "window": record}
+        try:
+            settings.save()
+        except OSError as exc:
+            say(f"Could not remember the window's size: {exc}")
+
     try:
-        return launch_desktop(app=build_app(), host=host, port=port, debug=args.debug, sock=sock)
+        return launch_desktop(
+            app=build_app(), host=host, port=port, debug=args.debug, sock=sock,
+            window_state=(settings.ui or {}).get("window"), on_close=remember_window,
+        )
     except Exception as exc:
         say(f"Could not open desktop window ({exc}), opening browser fallback...")
         # That attempt ran the app's lifespan and took the socket down with it. Both have

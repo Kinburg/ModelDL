@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -386,3 +388,245 @@ def test_no_webview2_interop_leaves_the_window_as_it_was():
     from sfd import desktop
 
     assert desktop.enable_text_context_menus(object()) is False
+
+
+# --- the folder dialog's starting point ------------------------------------------------
+
+
+class _PywebviewWindow:
+    """Checks `directory` the way pywebview 6 does before it opens anything:
+    `os.path.exists(directory)`, which raises on None."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.directories: list = []
+
+    def create_file_dialog(self, dialog_type, directory="", **_):
+        os.path.exists(directory)
+        self.directories.append(directory)
+        return self.answer
+
+
+@pytest.fixture
+def no_fallback_dialogs(monkeypatch):
+    """Past the window's own dialog lie Tk and PowerShell, both of which would open a real
+    dialog in front of whoever runs the tests. Shut both off: a dialog that falls through
+    to them answers None here instead of waiting for a click."""
+    from sfd import desktop
+
+    monkeypatch.setitem(sys.modules, "tkinter", None)
+    monkeypatch.setattr(desktop.platform, "system", lambda: "Tests")
+
+
+def test_a_first_run_folder_dialog_opens_in_the_window(no_fallback_dialogs):
+    """No library folder yet — every first run — leaves nothing to start in. That used to
+    reach pywebview as None, which it cannot check, and the dialog fell through to one
+    that opened behind the app: "Add folder" and the sidebar's + did nothing visible."""
+    from sfd import desktop
+
+    window = _PywebviewWindow(("D:\\Models",))
+    assert desktop._pick_folder("", window) == "D:\\Models"
+    assert window.directories == [str(Path.home())]
+
+
+def test_a_folder_that_is_gone_opens_the_dialog_in_the_nearest_one_left(tmp_path, no_fallback_dialogs):
+    from sfd import desktop
+
+    window = _PywebviewWindow(("D:\\Models",))
+    assert desktop._pick_folder(str(tmp_path / "gone" / "deeper"), window) == "D:\\Models"
+    assert window.directories == [str(tmp_path.resolve())]
+
+
+def test_a_first_run_file_dialog_opens_in_the_window(no_fallback_dialogs):
+    from sfd import desktop
+
+    window = _PywebviewWindow(("D:\\Models\\a.safetensors",))
+    assert desktop._pick_file("", window) == "D:\\Models\\a.safetensors"
+    assert window.directories == [str(Path.home())]
+
+
+def test_the_powershell_dialogs_open_in_front():
+    """Their process has no window, so without an owner above everything Windows puts the
+    dialog behind the app — or the browser, in browser mode — where nobody finds it."""
+    from sfd import desktop
+
+    commands: list[str] = []
+
+    def run(cmd, **_):
+        commands.append(cmd[-1])
+        return MagicMock(stdout="")
+
+    with patch.object(desktop.platform, "system", lambda: "Windows"), \
+            patch.object(desktop.subprocess, "run", run), \
+            patch.object(desktop.threading, "main_thread", lambda: None):
+        desktop._pick_folder("", None)
+        desktop._pick_file("", None)
+
+    assert len(commands) == 2
+    for command in commands:
+        assert "TopMost = $true" in command
+        assert ".ShowDialog($owner)" in command
+
+
+# --- the window's size and place ---------------------------------------------------------
+
+SCREEN = (0, 0, 3840, 2088)  # a 4K display's working area, taskbar off the bottom
+
+
+def test_a_window_goes_back_where_it_was():
+    saved = {"x": 300, "y": 200, "width": 2400, "height": 1500, "maximized": False}
+    assert desktop_placement(saved, [SCREEN]) == (300, 200, 2400, 1500)
+
+
+def test_a_window_on_a_second_screen_stays_there():
+    saved = {"x": 4000, "y": 100, "width": 1600, "height": 1000}
+    assert desktop_placement(saved, [SCREEN, (3840, 0, 2560, 1400)]) == (4000, 100, 1600, 1000)
+
+
+def test_a_window_on_a_screen_that_is_gone_opens_where_a_new_one_would():
+    """Left on a monitor unplugged since: put back there it would be on no screen at all,
+    with nothing to grab to drag it back."""
+    saved = {"x": -1800, "y": 100, "width": 1600, "height": 1000}
+    assert desktop_placement(saved, [SCREEN]) is None
+
+
+def test_a_window_whose_title_bar_is_off_the_top_is_not_put_back_there():
+    saved = {"x": 100, "y": -400, "width": 1600, "height": 1000}
+    assert desktop_placement(saved, [SCREEN]) is None
+
+
+def test_a_window_too_big_for_its_screen_now_is_shrunk_onto_it():
+    """Left on a big display, opened on a laptop's."""
+    saved = {"x": 300, "y": 200, "width": 3000, "height": 2000}
+    assert desktop_placement(saved, [(0, 0, 1920, 1040)]) == (0, 0, 1920, 1040)
+
+
+def test_a_window_hanging_off_an_edge_is_moved_back_on():
+    saved = {"x": 1800, "y": 100, "width": 800, "height": 600}
+    assert desktop_placement(saved, [(0, 0, 1920, 1040)]) == (1120, 100, 800, 600)
+
+
+@pytest.mark.parametrize("saved", [
+    None, "1360x860", {}, {"x": 1, "y": 2, "width": "wide", "height": 3},
+    {"x": 1, "y": 2, "width": 0, "height": 600},
+])
+def test_nothing_usable_saved_opens_where_a_new_window_would(saved):
+    assert desktop_placement(saved, [SCREEN]) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
+def test_the_screens_are_asked_of_windows():
+    from sfd import desktop
+
+    areas = desktop.work_areas()
+    assert areas and all(width > 0 and height > 0 for _x, _y, width, height in areas)
+
+
+def desktop_placement(saved, areas):
+    from sfd import desktop
+
+    return desktop.placement(saved, areas)
+
+
+def test_a_normal_window_is_remembered_as_it_is():
+    from sfd import desktop
+
+    record = desktop.window_record("Normal", (10, 20, 1500, 900), (0, 0, 1, 1), was_maximized=True)
+    assert record == {"x": 10, "y": 20, "width": 1500, "height": 900, "maximized": False}
+
+
+def test_a_maximized_window_keeps_the_size_it_goes_back_to():
+    from sfd import desktop
+
+    record = desktop.window_record("Maximized", (-8, -8, 3856, 2104), (10, 20, 1500, 900), False)
+    assert record == {"x": 10, "y": 20, "width": 1500, "height": 900, "maximized": True}
+
+
+@pytest.mark.parametrize("was_maximized", [True, False])
+def test_a_window_closed_from_the_taskbar_comes_back_as_it_was_before(was_maximized):
+    from sfd import desktop
+
+    record = desktop.window_record("Minimized", (-32000, -32000, 160, 28), (10, 20, 1500, 900), was_maximized)
+    assert record == {"x": 10, "y": 20, "width": 1500, "height": 900, "maximized": was_maximized}
+
+
+def _closing_window(state="Normal", bounds=(10, 20, 1500, 900), restore=None):
+    from types import SimpleNamespace
+
+    rect = lambda r: SimpleNamespace(X=r[0], Y=r[1], Width=r[2], Height=r[3])  # noqa: E731
+    events = SimpleNamespace(
+        before_show=_Event(), maximized=_Event(), restored=_Event(), closing=_Event()
+    )
+    form = SimpleNamespace(WindowState=state, Bounds=rect(bounds), RestoreBounds=rect(restore or bounds))
+    return SimpleNamespace(events=events, native=form)
+
+
+def test_a_window_minimized_from_maximized_is_remembered_maximized():
+    from sfd import desktop
+
+    window = _closing_window("Minimized", (-32000, -32000, 160, 28), (10, 20, 1500, 900))
+    memory = desktop.WindowMemory(None)
+    memory.attach(window)
+    for handler in window.events.maximized.handlers:
+        handler()
+    for handler in window.events.closing.handlers:
+        handler(window)
+    assert memory.record == {"x": 10, "y": 20, "width": 1500, "height": 900, "maximized": True}
+
+
+def _fake_launch(monkeypatch, window):
+    from types import SimpleNamespace
+
+    from sfd import desktop
+
+    stopped: list[bool] = []
+
+    class Server:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            stopped.append(True)
+
+        def join(self, timeout=None):
+            pass
+
+    def start(**_):
+        # The person closes the window.
+        for handler in window.events.closing.handlers:
+            handler(window)
+
+    monkeypatch.setattr(desktop, "webview", SimpleNamespace(create_window=lambda **_: window, start=start))
+    monkeypatch.setattr(desktop, "ServerThread", Server)
+    monkeypatch.setattr(desktop, "wait_for_server", lambda *args, **kwargs: True)
+    monkeypatch.setattr(desktop, "enable_text_context_menus", lambda: True)
+    return stopped
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the window is remembered on Windows only")
+def test_how_the_window_was_left_is_handed_back_once_the_server_has_stopped(monkeypatch):
+    """Saved after the server is down, so no request is writing the settings at the time."""
+    from sfd import desktop
+
+    window = _closing_window("Normal", (10, 20, 1500, 900))
+    stopped = _fake_launch(monkeypatch, window)
+    seen = []
+
+    assert desktop.launch_desktop(None, on_close=lambda record: seen.append((record, list(stopped)))) == 0
+    assert seen == [({"x": 10, "y": 20, "width": 1500, "height": 900, "maximized": False}, [True])]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the window is remembered on Windows only")
+def test_a_window_size_that_cannot_be_saved_does_not_reopen_the_app(monkeypatch):
+    """serve.py opens the browser when launch_desktop raises; a closed app must not."""
+    from sfd import desktop
+
+    _fake_launch(monkeypatch, _closing_window())
+
+    def broken(record):
+        raise OSError("read-only folder")
+
+    assert desktop.launch_desktop(None, on_close=broken) == 0
